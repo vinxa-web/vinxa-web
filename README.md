@@ -1,1 +1,1 @@
-# vinxa-web
+# Vinxa Web
