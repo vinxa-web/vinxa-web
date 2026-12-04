@@ -3,6 +3,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import meetings
+from app.api import dashboard
+
 
 
 app = FastAPI(
@@ -29,7 +31,10 @@ app.include_router(
     meetings.router,
     prefix="/api/v1"
 )
-
+app.include_router(
+    dashboard.router,
+    prefix="/api/v1",
+)
 
 @app.get("/")
 async def root():
