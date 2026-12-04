@@ -1,15 +1,21 @@
+
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownRight, ArrowRight, ArrowUpRight, Bell, CalendarDays, Check,
   ChevronDown, CircleHelp, Clock3, Command, FileText, LayoutDashboard,
   Menu, Mic2, MoreHorizontal, Plus, Search, Settings2, Sparkles,
   X,
 } from "lucide-react";
-import { initialMeetings, navigation, type Meeting, type MeetingStatus } from "@/lib/mock-data";
+import { navigation, type Meeting, type MeetingStatus } from "@/lib/mock-data";
 import { ConsentRecordDialog, RecordingIndicator } from "@/components/recording/recording-controls";
 import { useBrowserRecording } from "@/components/recording/use-browser-recording";
+import {
+  meetingService,
+  type DashboardStats,
+} from "@/services/meetingService";
+
 
 type Page = (typeof navigation)[number]["id"];
 
@@ -52,7 +58,7 @@ function MeetingRow({ meeting, onOpen }: { meeting: Meeting; onOpen: (meeting: M
 
 export default function Dashboard() {
   const [activePage, setActivePage] = useState<Page>("Overview");
-  const [meetings, setMeetings] = useState(initialMeetings);
+  const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [query, setQuery] = useState("");
   const [showMeetingDialog, setShowMeetingDialog] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<Meeting | null>(null);
@@ -64,32 +70,141 @@ export default function Dashboard() {
   const [recordingTitle, setRecordingTitle] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
   const activeMeetingIdRef = useRef<string | null>(null);
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+
+  // Load meetings from the FastAPI backend when the dashboard opens.
+  useEffect(() => {
+    async function loadMeetings() {
+      try {
+        const data = await meetingService.getAll();
+        setMeetings(data);
+      } catch (error) {
+        console.error("Failed to load meetings:", error);
+        setToast("Unable to load meetings from the server");
+      }
+    }
+
+    loadMeetings();
+  }, []);
+
+  useEffect(() => {
+    async function loadDashboardStats() {
+      try {
+        const data = await meetingService.getDashboardStats();
+        setStats(data);
+      } catch (error) {
+        console.error("Failed to load dashboard statistics:", error);
+      }
+    }
+
+    loadDashboardStats();
+  }, []);
+
+  // Handle the completed browser recording.
   const capture = useBrowserRecording((recording) => {
     const activeMeetingId = activeMeetingIdRef.current;
+
     if (!activeMeetingId) return;
+
     const minutes = Math.max(1, Math.round(recording.durationSeconds / 60));
-    setMeetings((current) => current.map((meeting) => meeting.id === activeMeetingId
-      ? { ...meeting, status: "Processing", duration: `${minutes} min`, audioUrl: recording.url, audioType: recording.blob.type }
-      : meeting));
+
+    // Update the local UI immediately.
+    setMeetings((current) =>
+      current.map((meeting) =>
+        meeting.id === activeMeetingId
+          ? {
+            ...meeting,
+            status: "Processing",
+            duration: `${minutes} min`,
+            audioUrl: recording.url,
+            audioType: recording.blob.type,
+          }
+          : meeting
+      )
+    );
+
+    // Update the meeting status in PostgreSQL.
+    meetingService
+      .update(activeMeetingId, { status: "processing" })
+      .catch((error) => {
+        console.error("Failed to update meeting status:", error);
+        setToast("Recording saved locally, but status update failed");
+      });
+
     activeMeetingIdRef.current = null;
+
     setToast("Recording saved in this browser session");
     window.setTimeout(() => setToast(""), 3500);
   });
-  const filteredMeetings = useMemo(() => meetings.filter((meeting) => `${meeting.title} ${meeting.category} ${meeting.speakers.map((speaker) => speaker.name).join(" ")}`.toLowerCase().includes(query.toLowerCase())), [meetings, query]);
 
-  function goTo(page: Page) { setActivePage(page); setMobileMenuOpen(false); if (page === "Search") window.setTimeout(() => searchRef.current?.focus(), 50); }
-  async function startMeeting(title: string) {
-    const id = `m${Date.now()}`;
-    const started = await capture.start(title);
-    if (!started) return;
-    activeMeetingIdRef.current = id;
-    const newMeeting: Meeting = { id, title, date: "Just now", duration: "00:00", speakers: [{ name: "Alex Morgan", initials: "AM", color: "#e8e5ff" }], status: "In progress", category: "Uncategorized" };
-    setMeetings((current) => [newMeeting, ...current]);
-    setRecordingTitle(title);
-    setShowMeetingDialog(false);
-    setActivePage("Meetings");
+  const filteredMeetings = useMemo(
+    () =>
+      meetings.filter((meeting) =>
+        `${meeting.title} ${meeting.category} ${meeting.speakers
+          .map((speaker) => speaker.name)
+          .join(" ")}`
+          .toLowerCase()
+          .includes(query.toLowerCase())
+      ),
+    [meetings, query]
+  );
+
+  function goTo(page: Page) {
+    setActivePage(page);
+    setMobileMenuOpen(false);
+    if (page === "Search") window.setTimeout(() => searchRef.current?.focus(), 50);
   }
-  function toggleSetting(key: keyof typeof settings) { setSettings((current) => ({ ...current, [key]: !current[key] })); }
+
+  // Create the database record first, then start browser recording.
+  async function startMeeting(title: string) {
+    try {
+      // 1. Create the meeting in PostgreSQL.
+      const createdMeeting = await meetingService.create({
+        title,
+        category: "Uncategorized",
+        consent_accepted: true,
+      });
+
+      // 2. Start browser recording.
+      const started = await capture.start(title);
+
+      // 3. Clean up the database record if recording fails.
+      if (!started) {
+        try {
+          await meetingService.delete(createdMeeting.id);
+        } catch (deleteError) {
+          console.error("Failed to clean up meeting:", deleteError);
+        }
+        return;
+      }
+
+      // 4. Store the backend-generated meeting ID.
+      activeMeetingIdRef.current = createdMeeting.id;
+
+      // 5. Update the dashboard.
+      setMeetings((current) => [
+        createdMeeting,
+        ...current,
+      ]);
+
+      setRecordingTitle(title);
+      setShowMeetingDialog(false);
+      setActivePage("Meetings");
+
+    } catch (error) {
+      console.error("Failed to start meeting:", error);
+
+      setToast(
+        error instanceof Error
+          ? error.message
+          : "Unable to start meeting"
+      );
+    }
+  }
+
+  function toggleSetting(key: keyof typeof settings) {
+    setSettings((current) => ({ ...current, [key]: !current[key] }));
+  }
 
   return <div className="app-shell">
     <aside className={`sidebar ${mobileMenuOpen ? "sidebar-open" : ""}`}>
@@ -119,8 +234,53 @@ export default function Dashboard() {
         {activePage === "Settings" ? <SettingsPage settings={settings} onToggle={toggleSetting} /> : <>
           <div className="page-intro"><div><p className="eyebrow">{activePage === "Meetings" ? "YOUR LIBRARY" : activePage === "Search" ? "FIND ANYTHING" : "THURSDAY, MAY 22, 2025"}</p><h1>{activePage === "Meetings" ? "All meetings" : activePage === "Search" ? "Search your meetings" : <>Good morning, Alex <span className="wave">✳</span></>}</h1><p className="intro-subtitle">{activePage === "Meetings" ? "Everything your team has discussed, all in one place." : activePage === "Search" ? "Find a conversation, decision, or action item in seconds." : "Here’s what’s happening across your workspace."}</p></div><button className="primary-button intro-cta" onClick={() => setShowMeetingDialog(true)}><Plus size={16} strokeWidth={2.2} />Start new meeting</button></div>
           {activePage === "Overview" && <>
-            <section className="hero-card"><div className="hero-copy"><span className="hero-kicker"><Sparkles size={13} /> YOUR AI MEETING ASSISTANT</span><h2>Be present.<br /><span>We’ll take notes.</span></h2><p>Record both sides of the call from the browser tab you’re already using.</p><button onClick={() => setShowMeetingDialog(true)} className="hero-button">Start a new meeting <ArrowRight size={15} /></button><div className="hero-proof"><span className="proof-avatars"><i>AM</i><i>SC</i><i>JL</i></span><span>Built for back-to-back calls</span><span className="proof-stars">★★★★★</span></div></div><div className="hero-art" aria-hidden="true"><div className="hero-orbit orbit-one"/><div className="hero-orbit orbit-two"/><div className="hero-glow"/><div className="wave-card"><div className="wave-card-top"><span className="wave-live"><i /> BROWSER AUDIO SESSION</span><span className="wave-time">MIC + TAB</span></div><div className="waveform">{Array.from({ length: 43 }, (_, i) => <i key={i} style={{ height: `${12 + Math.abs(Math.sin(i * 1.71) * Math.cos(i * 0.31)) * 47}px`, opacity: i < 28 ? 0.9 : 0.33 }} />)}</div><div className="wave-card-bottom"><span className="wave-avatar"><Mic2 size={12} /></span><span className="transcript"><i>Dual-source audio</i><span>Mixed locally in your browser</span></span><span className="wave-ai"><Sparkles size={14} /></span></div></div><div className="summary-float"><span><Check size={12} /></span><span><b>Local recording</b><small>Download it when you’re done</small></span></div><div className="ai-orb"><Mic2 size={22} /></div></div><span className="hero-bottom-note">NO BOT. NO INSTALL. JUST YOUR BROWSER.</span></section>
-            <section className="stats-grid" aria-label="Meeting statistics"><StatCard icon={CalendarDays} label="Total meetings" value="128" delta="12.8%" deltaDirection="up" note="vs. last month" tone="stat-lilac" /><StatCard icon={Clock3} label="Hours recorded" value="64.5" delta="8.2%" deltaDirection="up" note="vs. last month" tone="stat-blue" /><StatCard icon={Sparkles} label="AI summaries" value="96" delta="4.3%" deltaDirection="up" note="vs. last month" tone="stat-peach" /><StatCard icon={Check} label="Action items" value="342" delta="2.1%" deltaDirection="down" note="vs. last month" tone="stat-mint" /></section>
+            <section className="hero-card"><div className="hero-copy"><span className="hero-kicker"><Sparkles size={13} /> YOUR AI MEETING ASSISTANT</span><h2>Be present.<br /><span>We’ll take notes.</span></h2><p>Record both sides of the call from the browser tab you’re already using.</p><button onClick={() => setShowMeetingDialog(true)} className="hero-button">Start a new meeting <ArrowRight size={15} /></button><div className="hero-proof"><span className="proof-avatars"><i>AM</i><i>SC</i><i>JL</i></span><span>Built for back-to-back calls</span><span className="proof-stars">★★★★★</span></div></div><div className="hero-art" aria-hidden="true"><div className="hero-orbit orbit-one" /><div className="hero-orbit orbit-two" /><div className="hero-glow" /><div className="wave-card"><div className="wave-card-top"><span className="wave-live"><i /> BROWSER AUDIO SESSION</span><span className="wave-time">MIC + TAB</span></div><div className="waveform">{Array.from({ length: 43 }, (_, i) => <i key={i} style={{ height: `${12 + Math.abs(Math.sin(i * 1.71) * Math.cos(i * 0.31)) * 47}px`, opacity: i < 28 ? 0.9 : 0.33 }} />)}</div><div className="wave-card-bottom"><span className="wave-avatar"><Mic2 size={12} /></span><span className="transcript"><i>Dual-source audio</i><span>Mixed locally in your browser</span></span><span className="wave-ai"><Sparkles size={14} /></span></div></div><div className="summary-float"><span><Check size={12} /></span><span><b>Local recording</b><small>Download it when you’re done</small></span></div><div className="ai-orb"><Mic2 size={22} /></div></div><span className="hero-bottom-note">NO BOT. NO INSTALL. JUST YOUR BROWSER.</span></section>
+            <section className="stats-grid" aria-label="Meeting statistics">
+              <StatCard
+                icon={CalendarDays}
+                label="Total meetings"
+                value={stats ? stats.total_meetings.toLocaleString() : "—"}
+                delta={stats ? `${Math.abs(stats.total_meetings_change)}%` : "—"}
+                deltaDirection={
+                  stats && stats.total_meetings_change < 0 ? "down" : "up"
+                }
+                note="vs. last month"
+                tone="stat-lilac"
+              />
+              <StatCard
+                icon={Clock3}
+                label="Hours recorded"
+                value={stats ? stats.hours_recorded.toFixed(1) : "—"}
+                delta={stats ? `${Math.abs(stats.hours_recorded_change)}%` : "—"}
+                deltaDirection={
+                  stats && stats.hours_recorded_change < 0 ? "down" : "up"
+                }
+                note="vs. last month"
+                tone="stat-blue"
+              />
+              <StatCard
+                icon={Sparkles}
+                label="AI summaries"
+                value={stats ? stats.ai_summaries.toLocaleString() : "—"}
+                delta={stats ? `${Math.abs(stats.ai_summaries_change)}%` : "—"}
+                deltaDirection={
+                  stats && stats.ai_summaries_change < 0 ? "down" : "up"
+                }
+                note="vs. last month"
+                tone="stat-peach"
+              />
+              <StatCard
+                icon={Check}
+                label="Action items"
+                value={stats ? stats.action_items.toLocaleString() : "—"}
+                delta={stats ? `${Math.abs(stats.action_items_change)}%` : "—"}
+                deltaDirection={
+                  stats && stats.action_items_change < 0 ? "down" : "up"
+                }
+                note="vs. last month"
+                tone="stat-mint"
+              />
+            </section>
           </>}
           {activePage === "Overview" && <section className="insight-strip"><span className="insight-icon"><Sparkles size={15} /></span><span className="insight-text"><b>Your team is on a roll.</b> You’ve recorded 18% more meeting insights this month.</span><button onClick={() => goTo("Meetings")} className="insight-link">View insights <ArrowRight size={13} /></button></section>}
           <section className="meetings-section"><div className="section-heading"><div><div className="flex items-center gap-2"><h2>{activePage === "Search" ? "Search results" : activePage === "Overview" ? "Recent meetings" : "All meetings"}</h2>{activePage === "Search" && query && <span className="result-count">{filteredMeetings.length}</span>}</div><p>{activePage === "Overview" ? "Pick up where your team left off." : activePage === "Search" ? (query ? `Results matching “${query}”` : "Type in the search bar to find a meeting.") : "A shared record of your team’s best thinking."}</p></div><div className="section-actions"><button className="filter-button" onClick={() => { setQuery(""); if (activePage === "Overview") setActivePage("Meetings"); }}><span className="filter-dot" />{activePage === "Overview" ? "This week" : "All time"}<ChevronDown size={14} /></button><button className="view-all-button" onClick={() => goTo("Meetings")}>{activePage === "Overview" ? "View all" : ""}{activePage === "Overview" && <ArrowRight size={14} />}</button></div></div>
