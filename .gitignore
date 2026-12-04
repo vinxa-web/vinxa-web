@@ -1,10 +1,60 @@
-.venv/
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+
+# Virtual environment
+.venv/
+venv/
+env/
+ENV/
+
+# Environment variables and secrets
 .env
-.pytest_cache/
-.mypy_cache/
-.coverage
-htmlcov/
-.idea/
+.env.*
+!.env.example
+
+# IDE and editors
 .vscode/
+.idea/
+*.sublime-workspace
+
+# Testing and coverage
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+
+# Build and distribution
+build/
+dist/
+*.egg-info/
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Temporary files
+*.tmp
+*.bak
+
+# Local databases and uploaded files
+*.db
+*.sqlite3
+uploads/
+storage/
+
+# Python type checking
+.pyright/
