@@ -1,10 +1,33 @@
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.api import meetings
+
 
 app = FastAPI(
     title="Vinxa API",
-    description="Backend API for Vinxa - AI-powered meeting notes",
+    description="Backend API for Vinxa - AI Meeting Notes",
     version="1.0.0"
+)
+
+
+# CORS configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:3000",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# Register API routers
+app.include_router(
+    meetings.router,
+    prefix="/api/v1"
 )
 
 
